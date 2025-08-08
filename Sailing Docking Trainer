@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Sailboat Docking Trainer – Standalone</title>
+<style>
+  html,body{margin:0;padding:0;background:#0b1f3a;color:#0e1726;font:14px system-ui, -apple-system, Segoe UI, Roboto, sans-serif;}
+  #wrap{display:flex;flex-direction:column;align-items:center;gap:8px;padding:10px}
+  #hud{background:#ffffffcc;border-radius:10px;padding:8px 12px}
+  canvas{border:1px solid #000;border-radius:10px;box-shadow:0 8px 16px rgba(0,0,0,.25);background:#0d2240}
+  #note{color:#e2e8f0;font-size:12px}
+  button{padding:6px 10px;border-radius:8px;border:0;background:#2563eb;color:#fff;cursor:pointer}
+  button:hover{background:#3b82f6}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud">
+    <span id="status">Loading…</span>
+    <span id="score" style="margin-left:12px">Score: 0</span>
+    <span id="level" style="margin-left:12px">Level 1</span>
+    <span id="scenario" style="margin-left:12px">Scenario 1/5</span>
+    <span id="time" style="margin-left:12px">Time 2:00</span>
+    <button id="resetBtn" title="Reset (R)" style="margin-left:12px">Reset</button>
+    <button id="nextBtn" title="Next (N)">Next</button>
+  </div>
+  <canvas id="c" width="960" height="540"></canvas>
+  <div id="note">Controls: ←/→ rotate • ↑ thrust • ↓ reverse • R reset • N next </div>
+</div>
+<script>
+(function(){
+'use strict';
+
+// Palette
+const WATER_TOP = "#7ec3ff";
+const WATER_BOTTOM = "#4ea2f4";
+const DOCK_GREY = "#8b8b8b";
+const DOCK_SHADOW = "#6d6d6d";
+const TARGET_COLOR = "#22d3ee";
+const BOAT_WHITE = "#ffffff";
+
+// DOM
+const cnv = document.getElementById('c');
+const ctx = cnv.getContext('2d');
+const statusEl = document.getElementById('status');
+const scoreEl = document.getElementById('score');
+const levelEl = document.getElementById('level');
+const scenEl = document.getElementById('scenario');
+const timeEl = document.getElementById('time');
+document.getElementById('resetBtn').onclick = () => fullReset();
+document.getElementById('nextBtn').onclick = () => advanceScenario();
+
+// Utils
+const clamp = (v,a,b)=>Math.max(a,Math.min(b,v));
+const deg2rad = (d)=>d*Math.PI/180;
+const rad2deg = (r)=>r*180/Math.PI;
+const randBetween=(a,b)=>a+Math.random()*(b-a);
+
+function rectsOverlap(a,b){
+  return !(a.x+a.w<b.x||a.x>b.x+b.w||a.y+a.h<b.y||a.y>b.y+b.h);
+}
+
+// State
+let score=0, level=1, scenario=1, timerSec=120, finished=false;
+let marina=null, targetSlip=null;
+let windDeg=0, windKts=6;
+
+const keys = Object.create(null);
+addEventListener('keydown',e=>keys[e.key]=true);
+addEventListener('keyup',e=>keys[e.key]=false);
+
+addEventListener('keydown',e=>{
+  if(e.key.toLowerCase()==='r') fullReset();
+  if(e.key.toLowerCase()==='n') advanceScenario();
+});
+
+// Boat
+const boat = {
+  x: cnv.width/2, y: cnv.height-90,
+  vx: 0, vy: 0, angle: -Math.PI/2,
+  length: 48, width: 18,
+  collisions: 0, timeAlive: 0
+};
+
+function levelParams(lvl){
+  if(lvl===1) return { fairwayW: 220, slipW: 42, windMin: 3, windMax: 7, drag: 0.995 };
+  if(lvl===2) return { fairwayW: 195, slipW: 34, windMin: 6, windMax: 12, drag: 0.992 };
+  return { fairwayW: 175, slipW: 28, windMin: 9, windMax: 16, drag: 0.990 };
+}
+
+function buildMarinaLayout(w,h,lvl){
+  const {fairwayW, slipW} = levelParams(lvl);
+  const margin = 60;
+  const slipLen = 120;
+  const lanes = 3;
+  const laneGap = 52;
+  const centerX = w/2;
+  const fairway = {x:centerX-fairwayW/2, y:margin, w:fairwayW, h:h-margin*2};
+  const docks=[], slips=[];
+  for(const side of ['left','right']){
+    for(let i=0;i<lanes;i++){
+      const laneOffset=(i+1)*(slipW+laneGap);
+      const dockX = side==='left' ? fairway.x - laneOffset : fairway.x + fairway.w + laneOffset - 12;
+      const dockW = 12;
+      const dock = {x:dockX, y:margin, w:dockW, h:h-margin*2, side};
+      docks.push(dock);
+      const gap=36, startY=margin+36;
+      for(let y=startY; y<h-margin-30; y+= slipLen+gap){
+        const sX = side==='left' ? dockX+dockW : dockX - slipLen;
+        const sY = y;
+        slips.push({x:sX, y:sY, w:slipLen, h:slipW, side});
+      }
+    }
+  }
+  // end caps
+  docks.push({x: fairway.x-12, y: margin-10, w: fairway.w+24, h:10, side:'capTop'});
+  docks.push({x: fairway.x-12, y: h-margin, w: fairway.w+24, h:10, side:'capBottom'});
+  return {fairway, docks, slips};
+}
+
+function pickTargetSlip(slips){
+  return slips[Math.floor(Math.random()*slips.length)];
+}
+
+function spawnBoat(){
+  boat.x = cnv.width/2;
+  boat.y = cnv.height-90;
+  boat.vx=boat.vy=0;
+  boat.angle= -Math.PI/2;
+  boat.collisions=0;
+  boat.timeAlive=0;
+}
+
+function setupScenario(){
+  marina = buildMarinaLayout(cnv.width, cnv.height, level);
+  targetSlip = pickTargetSlip(marina.slips);
+  spawnBoat();
+  const p = levelParams(level);
+  windKts = clamp(randBetween(p.windMin, p.windMax), 0, 40);
+  windDeg = randBetween(0,360);
+  timerSec = 120;
+  statusEl.textContent = `Level ${level} – Scenario ${scenario}: Dock before time runs out.`;
+  levelEl.textContent = `Level ${level}`;
+  scenEl.textContent = `Scenario ${scenario}/5`;
+  scoreEl.textContent = `Score: ${score}`;
+  timeEl.textContent = `Time 2:00`;
+}
+
+function fullReset(){
+  score=0; level=1; scenario=1; timerSec=120; finished=false;
+  setupScenario();
+}
+
+function advanceScenario(){
+  if (finished) return;
+  scenario++;
+  if (scenario>5){
+    scenario=1;
+    level++;
+    if(level>3){
+      finished=true;
+      statusEl.textContent = "All done! Three levels complete.";
+      return;
+    }
+  }
+  setupScenario();
+}
+
+function getBoatAABB(b){
+  const c = Math.cos(b.angle), s = Math.sin(b.angle);
+  const hw = b.width/2, hl = b.length/2;
+  const w = Math.abs(hl*c) + Math.abs(hw*s);
+  const h = Math.abs(hl*s) + Math.abs(hw*c);
+  return {x: b.x - w, y: b.y - h, w: w*2, h: h*2};
+}
+
+function facingOK(angle, side){
+  const a = (rad2deg(angle)+360)%360;
+  return side==='left' ? (a<60 || a>300) : (a>120 && a<240);
+}
+
+// Timer interval
+setInterval(()=>{
+  if (finished) return;
+  timerSec--;
+  if (timerSec<=0){
+    score -= 100;
+    statusEl.textContent = "Time! -100 pts. New scenario.";
+    scoreEl.textContent = `Score: ${score}`;
+    advanceScenario();
+    return;
+  }
+  const m = Math.floor(timerSec/60);
+  const s = String(timerSec%60).padStart(2,'0');
+  timeEl.textContent = `Time ${m}:${s}`;
+}, 1000);
+
+// Loop
+function drawRoundedRect(x,y,w,h,r){
+  const rr=Math.min(r,w/2,h/2);
+  ctx.beginPath();
+  ctx.moveTo(x+rr,y);
+  ctx.lineTo(x+w-rr,y);
+  ctx.quadraticCurveTo(x+w,y,x+w,y+rr);
+  ctx.lineTo(x+w,y+h-rr);
+  ctx.quadraticCurveTo(x+w,y+h,x+w-rr,y+h);
+  ctx.lineTo(x+rr,y+h);
+  ctx.quadraticCurveTo(x,y+h,x,y+h-rr);
+  ctx.lineTo(x,y+rr);
+  ctx.quadraticCurveTo(x,y,x+rr,y);
+  ctx.closePath();
+}
+
+function draw(){
+  // water
+  const grd = ctx.createLinearGradient(0,0,0,cnv.height);
+  grd.addColorStop(0, WATER_TOP);
+  grd.addColorStop(1, WATER_BOTTOM);
+  ctx.fillStyle = grd;
+  ctx.fillRect(0,0,cnv.width,cnv.height);
+
+  // fairway
+  ctx.fillStyle = "rgba(59,130,246,0.08)";
+  drawRoundedRect(marina.fairway.x, marina.fairway.y, marina.fairway.w, marina.fairway.h, 10);
+  ctx.fill();
+
+  // docks
+  for(const d of marina.docks){
+    ctx.fillStyle = DOCK_SHADOW;
+    drawRoundedRect(d.x+2, d.y+2, d.w, d.h, 3); ctx.fill();
+    ctx.fillStyle = DOCK_GREY;
+    drawRoundedRect(d.x, d.y, d.w, d.h, 3); ctx.fill();
+  }
+
+  // slips
+  ctx.strokeStyle = "rgba(255,255,255,0.22)";
+  ctx.lineWidth = 1;
+  for(const s of marina.slips){
+    drawRoundedRect(s.x, s.y, s.w, s.h, 4); ctx.stroke();
+  }
+
+  // target
+  if (targetSlip){
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = TARGET_COLOR;
+    drawRoundedRect(targetSlip.x, targetSlip.y, targetSlip.w, targetSlip.h, 6); ctx.stroke();
+  }
+
+  // boat
+  ctx.save();
+  ctx.translate(boat.x, boat.y);
+  ctx.rotate(boat.angle);
+  ctx.fillStyle = BOAT_WHITE;
+  ctx.beginPath();
+  const L=boat.length,W=boat.width;
+  ctx.moveTo(L/2,0);
+  ctx.lineTo(0,-W/2);
+  ctx.lineTo(-L/2,-W/3);
+  ctx.lineTo(-L/2,W/3);
+  ctx.lineTo(0,W/2);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  // HUD overlay (light)
+  ctx.fillStyle="#0e1726";
+  ctx.font="12px system-ui, -apple-system, Segoe UI, Roboto";
+  ctx.fillText(`Wind ${windKts.toFixed(0)} kts @ ${Math.round(windDeg)}°`, 12, cnv.height-12);
+}
+
+function update(){
+  if (finished) return;
+
+  // controls
+  const params = levelParams(level);
+  const turn=0.038, thrust=0.075, rev=0.05, drag=params.drag;
+  if (keys['ArrowLeft']) boat.angle -= turn;
+  if (keys['ArrowRight']) boat.angle += turn;
+  if (keys['ArrowUp']) { boat.vx += Math.cos(boat.angle)*thrust; boat.vy += Math.sin(boat.angle)*thrust; }
+  if (keys['ArrowDown']) { boat.vx -= Math.cos(boat.angle)*rev; boat.vy -= Math.sin(boat.angle)*rev; }
+
+  // wind
+  const wr = deg2rad(windDeg), wacc = windKts*0.0028;
+  boat.vx += Math.cos(wr)*wacc; boat.vy += Math.sin(wr)*wacc;
+
+  // drag + integrate
+  boat.vx *= drag; boat.vy *= drag;
+  boat.x += boat.vx; boat.y += boat.vy; boat.timeAlive+=1;
+
+  // bounds
+  if (boat.x<0) boat.x = cnv.width;
+  if (boat.x>cnv.width) boat.x = 0;
+  boat.y = clamp(boat.y, 0, cnv.height);
+
+  // docks collision
+  const footprint = getBoatAABB(boat);
+  for (const d of marina.docks){
+    if (rectsOverlap(footprint,d)){
+      boat.vx *= -0.3; boat.vy *= -0.3; boat.collisions=(boat.collisions||0)+1;
+      statusEl.textContent = "Bump! Keep it slow near docks.";
+    }
+  }
+
+  // success
+  if (targetSlip){
+    const inSlip = rectsOverlap(footprint, targetSlip);
+    const speed = Math.hypot(boat.vx, boat.vy);
+    if (inSlip && speed < 0.35 && facingOK(boat.angle, targetSlip.side)){
+      const windBonus = Math.round(windKts*1.5);
+      const timeBonus = Math.max(0, Math.round(timerSec*0.2));
+      const gained = 50 + windBonus + timeBonus;
+      score += gained;
+      scoreEl.textContent = `Score: ${score}`;
+      statusEl.textContent = `Docked! +${gained} pts`;
+      advanceScenario();
+    }
+  }
+}
+
+function loop(){
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// Boot
+setupScenario();
+statusEl.textContent = "Loaded. Good luck!";
+loop();
+
+})();</script>
+</body>
+</html>
